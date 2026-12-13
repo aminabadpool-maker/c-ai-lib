@@ -333,14 +333,205 @@ Vector* mlp_forward(const MLP *mlp, const Vector *input, CaiStatus *status) {
     return current;
 }
 
-static void free_cache_arrays(Vector **inputs, Vector **z_vecs, Vector **a_vecs, Vector **out_vecs, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        if (inputs) vec_free(inputs[i]);
-        if (z_vecs) vec_free(z_vecs[i]);
-        if (a_vecs) vec_free(a_vecs[i]);
-        if (out_vecs) vec_free(out_vecs[i]);
+typedef struct {
+    size_t num_layers;
+    float **z;
+    float **a;
+    float **out;
+    float **d_a;
+    float **d_z;
+    float **d_out;
+    size_t *sizes;
+} TrainWorkspace;
+
+static void train_workspace_free(TrainWorkspace *ws) {
+    if (!ws) return;
+    for (size_t l = 0; l < ws->num_layers; ++l) {
+        if (ws->z) free(ws->z[l]);
+        if (ws->a) free(ws->a[l]);
+        if (ws->out) free(ws->out[l]);
+        if (ws->d_a) free(ws->d_a[l]);
+        if (ws->d_z) free(ws->d_z[l]);
+        if (ws->d_out) free(ws->d_out[l]);
     }
-    free(inputs); free(z_vecs); free(a_vecs); free(out_vecs);
+    free(ws->z);
+    free(ws->a);
+    free(ws->out);
+    free(ws->d_a);
+    free(ws->d_z);
+    free(ws->d_out);
+    free(ws->sizes);
+    free(ws);
+}
+
+static TrainWorkspace* train_workspace_create(const MLP *mlp, CaiStatus *status) {
+    if (!mlp || !mlp->layers || mlp->num_layers == 0) {
+        if (status) *status = CAI_ERR_NULL;
+        return NULL;
+    }
+    size_t L = mlp->num_layers;
+    TrainWorkspace *ws = (TrainWorkspace*)calloc(1, sizeof(TrainWorkspace));
+    if (!ws) {
+        if (status) *status = CAI_ERR_ALLOC;
+        return NULL;
+    }
+    ws->num_layers = L;
+    ws->sizes = (size_t*)calloc(L, sizeof(size_t));
+    ws->z     = (float**)calloc(L, sizeof(float*));
+    ws->a     = (float**)calloc(L, sizeof(float*));
+    ws->out   = (float**)calloc(L, sizeof(float*));
+    ws->d_a   = (float**)calloc(L, sizeof(float*));
+    ws->d_z   = (float**)calloc(L, sizeof(float*));
+    ws->d_out = (float**)calloc(L, sizeof(float*));
+    if (!ws->sizes || !ws->z || !ws->a || !ws->out || !ws->d_a || !ws->d_z || !ws->d_out) {
+        train_workspace_free(ws);
+        if (status) *status = CAI_ERR_ALLOC;
+        return NULL;
+    }
+    for (size_t l = 0; l < L; ++l) {
+        const DenseLayer *layer = mlp->layers[l];
+        if (!layer || layer->output_size == 0) {
+            train_workspace_free(ws);
+            if (status) *status = CAI_ERR_DIM;
+            return NULL;
+        }
+        size_t n = layer->output_size;
+        ws->sizes[l] = n;
+        ws->z[l]     = (float*)malloc(n * sizeof(float));
+        ws->a[l]     = (float*)malloc(n * sizeof(float));
+        ws->out[l]   = (float*)malloc(n * sizeof(float));
+        ws->d_a[l]   = (float*)malloc(n * sizeof(float));
+        ws->d_z[l]   = (float*)malloc(n * sizeof(float));
+        ws->d_out[l] = (float*)malloc(n * sizeof(float));
+        if (!ws->z[l] || !ws->a[l] || !ws->out[l] || !ws->d_a[l] || !ws->d_z[l] || !ws->d_out[l]) {
+            train_workspace_free(ws);
+            if (status) *status = CAI_ERR_ALLOC;
+            return NULL;
+        }
+    }
+    if (status) *status = CAI_OK;
+    return ws;
+}
+
+static CaiStatus mlp_train_step_ws(MLP *mlp,
+                                     const Vector *input,
+                                     const Vector *target,
+                                     float learning_rate,
+                                     float momentum,
+                                     TrainWorkspace *ws,
+                                     float *loss_out) {
+    if (!mlp || !mlp->layers || mlp->num_layers == 0 || !input || !input->data || !target || !target->data || !ws) {
+        return CAI_ERR_NULL;
+    }
+    size_t L = mlp->num_layers;
+    DenseLayer *last_layer = mlp->layers[L - 1];
+    if (!last_layer || !last_layer->output_size) return CAI_ERR_DIM;
+    if (!ws->sizes || !ws->z || !ws->a || !ws->out || !ws->d_a || !ws->d_z || !ws->d_out) return CAI_ERR_NULL;
+    if (ws->num_layers != L) return CAI_ERR_DIM;
+    for (size_t l = 0; l < L; ++l) {
+        DenseLayer *layer = mlp->layers[l];
+        if (!layer || !layer->weights || !layer->weights->data || !layer->bias || !layer->bias->data ||
+            !layer->vel_weights || !layer->vel_weights->data || !layer->vel_bias || !layer->vel_bias->data) return CAI_ERR_NULL;
+        if (!ws->z[l] || !ws->a[l] || !ws->out[l] || !ws->d_a[l] || !ws->d_z[l] || !ws->d_out[l]) return CAI_ERR_NULL;
+        if (ws->sizes[l] != layer->output_size) return CAI_ERR_DIM;
+        if (!mat_is_finite(layer->weights) || !vec_is_finite(layer->bias) ||
+            !mat_is_finite(layer->vel_weights) || !vec_is_finite(layer->vel_bias)) return CAI_ERR_NONFINITE;
+        if (layer->activation && !layer->activation_deriv) layer->activation_deriv = act_get_deriv(layer->activation);
+        if (layer->activation && !layer->activation_deriv) return CAI_ERR_INVALID_ARG;
+        if (l > 0 && layer->input_size != mlp->layers[l - 1]->output_size) return CAI_ERR_DIM;
+    }
+    for (size_t l = 0; l < L; ++l) {
+        DenseLayer *layer = mlp->layers[l];
+        size_t in_sz = layer->input_size;
+        size_t out_sz = layer->output_size;
+        const float *x_data = (l == 0) ? input->data : ws->out[l - 1];
+        for (size_t i = 0; i < out_sz; ++i) {
+            float sum = layer->bias->data[i];
+            const float *w_row = &layer->weights->data[i * in_sz];
+            for (size_t j = 0; j < in_sz; ++j) {
+                sum += w_row[j] * x_data[j];
+            }
+            for (size_t j = 0; j < in_sz; ++j) {
+                sum += w_row[j] * x_data[j];
+            }
+            for (size_t j = 0; j < in_sz; ++j) {
+                sum += w_row[j] * x_data[j];
+            }
+            for (size_t j = 0; j < in_sz; ++j) {
+                sum += w_row[j] * x_data[j];
+            }
+            for (size_t j = 0; j < in_sz; ++j) {
+                sum += w_row[j] * x_data[j];
+            }
+            float z_val = sum;
+            if (!isfinite(z_val)) return CAI_ERR_NONFINITE;
+            ws->z[l][i] = z_val;
+            float a_val = layer->activation ? layer->activation(z_val) : z_val;
+            if (!isfinite(a_val)) return CAI_ERR_NONFINITE;
+            ws->a[l][i] = a_val;
+            ws->out[l][i] = a_val;
+        }
+        if (layer->use_softmax) {
+            Vector v_out = { out_sz, ws->out[l] };
+            if (vec_softmax(&v_out) != CAI_OK || !vec_is_finite(&v_out)) return CAI_ERR_NONFINITE;
+        }
+    }
+    const float *final_out = ws->out[L - 1];
+    size_t final_sz = last_layer->output_size;
+    double mse = 0.0;
+    for (size_t i = 0; i < final_sz; ++i) {
+        double diff = (double)final_out[i] - (double)target->data[i];
+        mse += 0.5 * diff * diff;
+        ws->d_out[L - 1][i] = (float)diff;
+    }
+    if (!isfinite(mse)) return CAI_ERR_NONFINITE;
+    if (loss_out) *loss_out = (float)mse;
+    for (size_t idx = L; idx > 0; --idx) {
+        size_t l = idx - 1;
+        DenseLayer *layer = mlp->layers[l];
+        size_t in_sz = layer->input_size;
+        size_t out_sz = layer->output_size;
+        const float *cur_d_out = ws->d_out[l];
+        if (layer->use_softmax) {
+            double dot = 0.0;
+            for (size_t k = 0; k < out_sz; ++k) dot += (double)cur_d_out[k] * (double)ws->out[l][k];
+            for (size_t i = 0; i < out_sz; ++i) {
+                double val = (double)ws->out[l][i] * ((double)cur_d_out[i] - dot);
+                if (!isfinite(val)) return CAI_ERR_NONFINITE;
+                ws->d_a[l][i] = (float)val;
+            }
+        } else {
+            for (size_t i = 0; i < out_sz; ++i) ws->d_a[l][i] = cur_d_out[i];
+        }
+        for (size_t i = 0; i < out_sz; ++i) {
+            float deriv = layer->activation ? layer->activation_deriv(ws->z[l][i]) : 1.0f;
+            double dz = (double)ws->d_a[l][i] * (double)deriv;
+            if (!isfinite(deriv) || !isfinite(dz)) return CAI_ERR_NONFINITE;
+            ws->d_z[l][i] = (float)dz;
+        }
+        if (l > 0) {
+            float *prev_d_out = ws->d_out[l - 1];
+            for (size_t j = 0; j < in_sz; ++j) prev_d_out[j] = 0.0f;
+            for (size_t i = 0; i < out_sz; ++i) {
+            const float *w_row = &layer->weights->data[i * in_sz];
+                float dz_i = ws->d_z[l][i];
+                for (size_t j = 0; j < in_sz; ++j) {
+                    prev_d_out[j] += w_row[j] * dz_i;
+                }
+            }
+            for (size_t j = 0; j < in_sz; ++j) {
+                if (!isfinite(prev_d_out[j])) return CAI_ERR_NONFINITE;
+            }
+        }
+        for (size_t i = 0; i < out_sz; ++i) {
+            float vb = momentum * layer->vel_bias->data[i] + learning_rate * ws->d_z[l][i];
+            float new_b = layer->bias->data[i] - vb;
+            if (!isfinite(vb) || !isfinite(new_b)) return CAI_ERR_NONFINITE;
+            layer->vel_bias->data[i] = vb;
+            layer->bias->data[i] = new_b;
+        }
+    }
+    return CAI_OK;
 }
 
 CaiStatus mlp_train_step_momentum(MLP *mlp,
@@ -349,144 +540,14 @@ CaiStatus mlp_train_step_momentum(MLP *mlp,
                                   float learning_rate,
                                   float momentum,
                                   float *loss_out) {
-    if (!mlp || !mlp->layers || mlp->num_layers == 0 || !input || !input->data || !target || !target->data) return CAI_ERR_NULL;
-    if (!isfinite(learning_rate) || learning_rate <= 0.0f) return CAI_ERR_INVALID_ARG;
-    if (!isfinite(momentum) || momentum < 0.0f || momentum >= 1.0f) return CAI_ERR_INVALID_ARG;
-    if (!vec_is_finite(input) || !vec_is_finite(target)) return CAI_ERR_NONFINITE;
-    size_t L = mlp->num_layers;
-    DenseLayer *last_layer = mlp->layers[L - 1];
-    if (!last_layer || input->size != mlp->layers[0]->input_size || target->size != last_layer->output_size) return CAI_ERR_DIM;
-    for (size_t l = 0; l < L; ++l) {
-        DenseLayer *layer = mlp->layers[l];
-        if (!layer || !layer->weights || !layer->bias || !layer->vel_weights || !layer->vel_bias) return CAI_ERR_NULL;
-        if (!mat_is_finite(layer->weights) || !vec_is_finite(layer->bias) ||
-            !mat_is_finite(layer->vel_weights) || !vec_is_finite(layer->vel_bias)) return CAI_ERR_NONFINITE;
-        if (layer->activation && !layer->activation_deriv) layer->activation_deriv = act_get_deriv(layer->activation);
-        if (layer->activation && !layer->activation_deriv) return CAI_ERR_INVALID_ARG;
-        if (l > 0 && layer->input_size != mlp->layers[l - 1]->output_size) return CAI_ERR_DIM;
-    }
-    Vector **inputs = (Vector**)calloc(L, sizeof(Vector*));
-    Vector **z_vecs = (Vector**)calloc(L, sizeof(Vector*));
-    Vector **a_vecs = (Vector**)calloc(L, sizeof(Vector*));
-    Vector **out_vecs = (Vector**)calloc(L, sizeof(Vector*));
-    if (!inputs || !z_vecs || !a_vecs || !out_vecs) {
-        free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_ALLOC;
-    }
-    for (size_t l = 0; l < L; ++l) {
-        DenseLayer *layer = mlp->layers[l];
-        const Vector *x_cur = (l == 0) ? input : out_vecs[l - 1];
-        inputs[l] = vec_create(x_cur->size); z_vecs[l] = vec_create(layer->output_size);
-        a_vecs[l] = vec_create(layer->output_size); out_vecs[l] = vec_create(layer->output_size);
-        if (!inputs[l] || !z_vecs[l] || !a_vecs[l] || !out_vecs[l]) {
-            free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_ALLOC;
-        }
-        for (size_t j = 0; j < x_cur->size; ++j) inputs[l]->data[j] = x_cur->data[j];
-        for (size_t i = 0; i < layer->output_size; ++i) {
-            double sum = (double)layer->bias->data[i];
-            for (size_t j = 0; j < layer->input_size; ++j) {
-                sum += (double)layer->weights->data[i * layer->input_size + j] * (double)x_cur->data[j];
-            }
-            float z_val = (float)sum;
-            if (!isfinite(z_val)) { free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE; }
-            z_vecs[l]->data[i] = z_val;
-            float a_val = layer->activation ? layer->activation(z_val) : z_val;
-            if (!isfinite(a_val)) { free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE; }
-            a_vecs[l]->data[i] = a_val; out_vecs[l]->data[i] = a_val;
-        }
-        if (layer->use_softmax && vec_softmax(out_vecs[l]) != CAI_OK) {
-            free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-        }
-    }
-    Vector *final_out = out_vecs[L - 1];
-    double mse = 0.0;
-    for (size_t i = 0; i < final_out->size; ++i) {
-        double diff = (double)final_out->data[i] - (double)target->data[i];
-        mse += 0.5 * diff * diff;
-    }
-    if (!isfinite(mse)) { free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE; }
-    if (loss_out) *loss_out = (float)mse;
-
-    Vector *d_out = vec_create(final_out->size);
-    if (!d_out) { free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_ALLOC; }
-    for (size_t i = 0; i < final_out->size; ++i) d_out->data[i] = final_out->data[i] - target->data[i];
-
-    for (size_t idx = L; idx > 0; --idx) {
-        size_t l = idx - 1;
-        DenseLayer *layer = mlp->layers[l];
-        Vector *d_a = vec_create(layer->output_size);
-        Vector *d_z = vec_create(layer->output_size);
-        Vector *d_prev_out = (l > 0) ? vec_create(layer->input_size) : NULL;
-        if (!d_a || !d_z || (l > 0 && !d_prev_out)) {
-            vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-            free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_ALLOC;
-        }
-        if (layer->use_softmax) {
-            double dot = 0.0;
-            for (size_t k = 0; k < layer->output_size; ++k) dot += (double)d_out->data[k] * (double)out_vecs[l]->data[k];
-            for (size_t i = 0; i < layer->output_size; ++i) {
-                double val = (double)out_vecs[l]->data[i] * ((double)d_out->data[i] - dot);
-                if (!isfinite(val)) {
-                    vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-                    free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-                }
-                d_a->data[i] = (float)val;
-            }
-        } else {
-            for (size_t i = 0; i < layer->output_size; ++i) d_a->data[i] = d_out->data[i];
-        }
-        for (size_t i = 0; i < layer->output_size; ++i) {
-            float deriv = layer->activation ? layer->activation_deriv(z_vecs[l]->data[i]) : 1.0f;
-            double dz = (double)d_a->data[i] * (double)deriv;
-            if (!isfinite(deriv) || !isfinite(dz)) {
-                vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-                free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-            }
-            d_z->data[i] = (float)dz;
-        }
-        if (d_prev_out) {
-            for (size_t j = 0; j < layer->input_size; ++j) {
-                double sum = 0.0;
-                for (size_t i = 0; i < layer->output_size; ++i) {
-                    sum += (double)layer->weights->data[i * layer->input_size + j] * (double)d_z->data[i];
-                }
-                if (!isfinite(sum)) {
-                    vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-                    free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-                }
-                d_prev_out->data[j] = (float)sum;
-            }
-        }
-        for (size_t i = 0; i < layer->output_size; ++i) {
-            double vb = (double)momentum * (double)layer->vel_bias->data[i] +
-                        (double)learning_rate * (double)d_z->data[i];
-            double new_b = (double)layer->bias->data[i] - vb;
-            if (!isfinite(vb) || !isfinite(new_b)) {
-                vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-                free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-            }
-            layer->vel_bias->data[i] = (float)vb;
-            layer->bias->data[i] = (float)new_b;
-            for (size_t j = 0; j < layer->input_size; ++j) {
-                size_t idx_w = i * layer->input_size + j;
-                double grad_w = (double)d_z->data[i] * (double)inputs[l]->data[j];
-                double vw = (double)momentum * (double)layer->vel_weights->data[idx_w] +
-                            (double)learning_rate * grad_w;
-                double new_w = (double)layer->weights->data[idx_w] - vw;
-                if (!isfinite(vw) || !isfinite(new_w)) {
-                    vec_free(d_a); vec_free(d_z); vec_free(d_prev_out); vec_free(d_out);
-                    free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L); return CAI_ERR_NONFINITE;
-                }
-                layer->vel_weights->data[idx_w] = (float)vw;
-                layer->weights->data[idx_w] = (float)new_w;
-            }
-        }
-        vec_free(d_a); vec_free(d_z); vec_free(d_out);
-        d_out = d_prev_out;
-    }
-    vec_free(d_out);
-    free_cache_arrays(inputs, z_vecs, a_vecs, out_vecs, L);
-    return CAI_OK;
+    CaiStatus ws_st = CAI_OK;
+    TrainWorkspace *ws = train_workspace_create(mlp, &ws_st);
+    if (!ws) return ws_st;
+    CaiStatus st = mlp_train_step_ws(mlp, input, target, learning_rate, momentum, ws, loss_out);
+    train_workspace_free(ws);
+    return st;
 }
+
 
 CaiStatus mlp_train_step(MLP *mlp,
                          const Vector *input,
@@ -601,6 +662,13 @@ CaiStatus mlp_fit_momentum(MLP *mlp,
     if (!order) return CAI_ERR_ALLOC;
     for (size_t n = 0; n < num_samples; ++n) order[n] = n;
 
+    CaiStatus ws_st = CAI_OK;
+    TrainWorkspace *ws = train_workspace_create(mlp, &ws_st);
+    if (!ws) {
+        free(order);
+        return ws_st;
+    }
+
     double last_epoch_loss = 0.0;
     for (size_t ep = 0; ep < epochs; ++ep) {
         if (shuffle && num_samples > 1) {
@@ -616,17 +684,18 @@ CaiStatus mlp_fit_momentum(MLP *mlp,
         for (size_t k = 0; k < num_samples; ++k) {
             size_t idx = order[k];
             float step_loss = 0.0f;
-            CaiStatus st = mlp_train_step_momentum(mlp, inputs[idx], targets[idx], learning_rate, momentum, &step_loss);
-            if (st != CAI_OK) { free(order); return st; }
-            if (!isfinite(step_loss)) { free(order); return CAI_ERR_NONFINITE; }
+            CaiStatus st = mlp_train_step_ws(mlp, inputs[idx], targets[idx], learning_rate, momentum, ws, &step_loss);
+            if (st != CAI_OK) { train_workspace_free(ws); free(order); return st; }
+            if (!isfinite(step_loss)) { train_workspace_free(ws); free(order); return CAI_ERR_NONFINITE; }
             epoch_loss += (double)step_loss;
         }
         last_epoch_loss = epoch_loss / (double)num_samples;
-        if (!isfinite(last_epoch_loss)) { free(order); return CAI_ERR_NONFINITE; }
+        if (!isfinite(last_epoch_loss)) { train_workspace_free(ws); free(order); return CAI_ERR_NONFINITE; }
     }
 
     free(order);
     if (final_loss_out) *final_loss_out = (float)last_epoch_loss;
+    train_workspace_free(ws);
     return CAI_OK;
 }
 
