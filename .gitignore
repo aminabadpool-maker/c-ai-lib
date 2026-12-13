@@ -1,0 +1,37 @@
+# فایل‌های آبجکت و کامپایل‌شده
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+*.exe
+*.out
+
+# فایل‌های باینری تست و مدل‌های ذخیره شده
+*.bin
+stress_test
+stress_xor
+check_xor
+xor_check
+heavy_suite
+clean_heavy
+dbg_xor
+test_momentum_cmp
+max_power_test
+apply_patch
+
+# فایل‌های موقت، لاگ و اسکریپت‌های اجرای تست
+*.log
+*.tmp
+*.swp
+*~
+run_*.sh
+*_test.sh
+push_*.sh
+inspect_*.sh
+
+# پوشه‌های بیلد رایج (در صورت استفاده در آینده)
+build/
+out/
+dist/
