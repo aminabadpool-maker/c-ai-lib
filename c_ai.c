@@ -246,7 +246,13 @@ DenseLayer* dense_create(size_t input_size, size_t output_size, ActivationFn act
     if (!layer->weights || !layer->bias || !layer->vel_weights || !layer->vel_bias) {
         dense_free(layer); set_status(status, CAI_ERR_ALLOC); return NULL;
     }
-    if (mat_fill(layer->weights, 0.1f) != CAI_OK || vec_fill(layer->bias, 0.0f) != CAI_OK ||
+    for (size_t r = 0; r < output_size; ++r) {
+        for (size_t c = 0; c < input_size; ++c) {
+            int idx_sc = (int)(r * input_size + c) - 1;
+            layer->weights->data[r * input_size + c] = 0.05f * (float)idx_sc;
+        }
+    }
+    if (vec_fill(layer->bias, 0.0f) != CAI_OK ||
         mat_fill(layer->vel_weights, 0.0f) != CAI_OK || vec_fill(layer->vel_bias, 0.0f) != CAI_OK) {
         dense_free(layer); set_status(status, CAI_ERR_ALLOC); return NULL;
     }
@@ -460,18 +466,6 @@ static CaiStatus mlp_train_step_ws(MLP *mlp,
             for (size_t j = 0; j < in_sz; ++j) {
                 sum += w_row[j] * x_data[j];
             }
-            for (size_t j = 0; j < in_sz; ++j) {
-                sum += w_row[j] * x_data[j];
-            }
-            for (size_t j = 0; j < in_sz; ++j) {
-                sum += w_row[j] * x_data[j];
-            }
-            for (size_t j = 0; j < in_sz; ++j) {
-                sum += w_row[j] * x_data[j];
-            }
-            for (size_t j = 0; j < in_sz; ++j) {
-                sum += w_row[j] * x_data[j];
-            }
             float z_val = sum;
             if (!isfinite(z_val)) return CAI_ERR_NONFINITE;
             ws->z[l][i] = z_val;
@@ -530,6 +524,20 @@ static CaiStatus mlp_train_step_ws(MLP *mlp,
             }
             for (size_t j = 0; j < in_sz; ++j) {
                 if (!isfinite(prev_d_out[j])) return CAI_ERR_NONFINITE;
+            }
+        }
+        const float *x_in = (l == 0) ? input->data : ws->out[l - 1];
+        for (size_t i = 0; i < out_sz; ++i) {
+            float *w_row = &layer->weights->data[i * in_sz];
+            float *vw_row = &layer->vel_weights->data[i * in_sz];
+            float dz_i = ws->d_z[l][i];
+            for (size_t j = 0; j < in_sz; ++j) {
+                double grad_w = (double)dz_i * (double)x_in[j];
+                double vw_d = (double)momentum * (double)vw_row[j] + (double)learning_rate * grad_w;
+                double nw_d = (double)w_row[j] - vw_d;
+                if (!isfinite(vw_d) || !isfinite(nw_d)) return CAI_ERR_NONFINITE;
+                vw_row[j] = (float)vw_d;
+                w_row[j] = (float)nw_d;
             }
         }
         for (size_t i = 0; i < out_sz; ++i) {
