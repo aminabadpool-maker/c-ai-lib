@@ -430,6 +430,11 @@ static CaiStatus mlp_train_step_ws(MLP *mlp,
     size_t L = mlp->num_layers;
     DenseLayer *last_layer = mlp->layers[L - 1];
     if (!last_layer || !last_layer->output_size) return CAI_ERR_DIM;
+    if (!mlp->layers[0] || input->size == 0 || target->size == 0 ||
+        input->size != mlp->layers[0]->input_size ||
+        target->size != last_layer->output_size) {
+        return CAI_ERR_DIM;
+    }
     if (!ws->sizes || !ws->z || !ws->a || !ws->out || !ws->d_a || !ws->d_z || !ws->d_out) return CAI_ERR_NULL;
     if (ws->num_layers != L) return CAI_ERR_DIM;
     for (size_t l = 0; l < L; ++l) {
