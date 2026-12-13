@@ -11,7 +11,9 @@ typedef enum {
     CAI_ERR_ALLOC = 3,
     CAI_ERR_OVERFLOW = 4,
     CAI_ERR_NONFINITE = 5,
-    CAI_ERR_INVALID_ARG = 6
+    CAI_ERR_INVALID_ARG = 6,
+    CAI_ERR_IO = 7,
+    CAI_ERR_FORMAT = 8
 } CaiStatus;
 
 typedef struct {
@@ -27,12 +29,10 @@ typedef struct {
 
 typedef float (*ActivationFn)(float);
 
-/* بررسی سلامت اعداد اعشاری */
 bool is_finite_f(float x);
 bool vec_is_finite(const Vector *v);
 bool mat_is_finite(const Matrix *m);
 
-/* ساخت و آزادسازی حافظه */
 Vector* vec_create(size_t size);
 void vec_free(Vector *v);
 CaiStatus vec_fill(Vector *v, float val);
@@ -41,23 +41,17 @@ Matrix* mat_create(size_t rows, size_t cols);
 void mat_free(Matrix *m);
 CaiStatus mat_fill(Matrix *m, float val);
 
-/* عملیات ریاضی پایه با بررسی ابعاد و سلامت عددی */
 Vector* mat_vec_mul(const Matrix *m, const Vector *v, CaiStatus *status);
 Matrix* mat_mul(const Matrix *a, const Matrix *b, CaiStatus *status);
 
-/* توابع فعال‌سازی و مشتق آن‌ها */
 float act_linear(float x);
 float act_linear_deriv(float x);
-
 float act_relu(float x);
 float act_relu_deriv(float x);
-
 float act_leaky_relu(float x);
 float act_leaky_relu_deriv(float x);
-
 float act_sigmoid(float x);
 float act_sigmoid_deriv(float x);
-
 float act_tanh(float x);
 float act_tanh_deriv(float x);
 
@@ -65,7 +59,6 @@ ActivationFn act_get_deriv(ActivationFn act_fn);
 CaiStatus vec_apply_activation(Vector *v, ActivationFn act_fn);
 CaiStatus vec_softmax(Vector *v);
 
-/* لایه تمام‌متصل (Dense) */
 typedef struct {
     size_t input_size;
     size_t output_size;
@@ -84,7 +77,6 @@ DenseLayer* dense_create(size_t input_size,
 void dense_free(DenseLayer *layer);
 Vector* dense_forward(const DenseLayer *layer, const Vector *input, CaiStatus *status);
 
-/* شبکه چندلایه (MLP) و آموزش با پس‌انتشار خطا (SGD + MSE) */
 typedef struct {
     size_t num_layers;
     DenseLayer **layers;
@@ -100,4 +92,15 @@ CaiStatus mlp_train_step(MLP *mlp,
                          float learning_rate,
                          float *loss_out);
 
-#endif /* C_AI_H */
+CaiStatus mlp_save(const MLP *mlp, const char *path);
+MLP* mlp_load(const char *path, CaiStatus *status);
+
+CaiStatus mlp_fit(MLP *mlp,
+                  const Vector * const *inputs,
+                  const Vector * const *targets,
+                  size_t num_samples,
+                  size_t epochs,
+                  float learning_rate,
+                  float *final_loss_out);
+
+#endif
