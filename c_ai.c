@@ -423,6 +423,10 @@ static CaiStatus mlp_train_step_ws(MLP *mlp,
     if (!mlp || !mlp->layers || mlp->num_layers == 0 || !input || !input->data || !target || !target->data || !ws) {
         return CAI_ERR_NULL;
     }
+    if (!isfinite(learning_rate) || learning_rate <= 0.0f ||
+        !isfinite(momentum) || momentum < 0.0f || momentum >= 1.0f) {
+        return CAI_ERR_INVALID_ARG;
+    }
     size_t L = mlp->num_layers;
     DenseLayer *last_layer = mlp->layers[L - 1];
     if (!last_layer || !last_layer->output_size) return CAI_ERR_DIM;
