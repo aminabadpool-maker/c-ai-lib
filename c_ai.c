@@ -502,20 +502,24 @@ CaiStatus mlp_save(const MLP *mlp, const char *path) {
         const DenseLayer *layer = mlp->layers[i];
         if (!layer || !layer->weights || !layer->weights->data || !layer->bias || !layer->bias->data) return CAI_ERR_NULL;
         if (layer->input_size == 0 || layer->output_size == 0) return CAI_ERR_DIM;
+        if (layer->input_size > SIZE_MAX / layer->output_size) return CAI_ERR_DIM;
+        size_t w_count = layer->output_size * layer->input_size;
+        if (w_count > SIZE_MAX / sizeof(float) || layer->output_size > SIZE_MAX / sizeof(float)) return CAI_ERR_DIM;
         if (!mat_is_finite(layer->weights) || !vec_is_finite(layer->bias)) return CAI_ERR_NONFINITE;
     }
     FILE *fp = fopen(path, "wb");
     if (!fp) return CAI_ERR_IO;
     CaiFileHeader hdr = { CAI_MODEL_MAGIC, CAI_MODEL_VERSION, (uint64_t)mlp->num_layers };
-    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1) { fclose(fp); return CAI_ERR_IO; }
+    if (fwrite(&hdr, sizeof(hdr), 1, fp) != 1 || ferror(fp)) { fclose(fp); return CAI_ERR_IO; }
     for (size_t i = 0; i < mlp->num_layers; ++i) {
         const DenseLayer *layer = mlp->layers[i];
         CaiLayerHeader lhdr = { (uint64_t)layer->input_size, (uint64_t)layer->output_size,
                                 act_to_id(layer->activation), layer->use_softmax ? 1u : 0u };
-        if (fwrite(&lhdr, sizeof(lhdr), 1, fp) != 1) { fclose(fp); return CAI_ERR_IO; }
+        if (fwrite(&lhdr, sizeof(lhdr), 1, fp) != 1 || ferror(fp)) { fclose(fp); return CAI_ERR_IO; }
         size_t w_count = layer->output_size * layer->input_size;
         if (fwrite(layer->weights->data, sizeof(float), w_count, fp) != w_count ||
-            fwrite(layer->bias->data, sizeof(float), layer->output_size, fp) != layer->output_size) {
+            fwrite(layer->bias->data, sizeof(float), layer->output_size, fp) != layer->output_size ||
+            ferror(fp)) {
             fclose(fp); return CAI_ERR_IO;
         }
     }
@@ -527,7 +531,7 @@ MLP* mlp_load(const char *path, CaiStatus *status) {
     FILE *fp = fopen(path, "rb");
     if (!fp) { set_status(status, CAI_ERR_IO); return NULL; }
     CaiFileHeader hdr;
-    if (fread(&hdr, sizeof(hdr), 1, fp) != 1) { fclose(fp); set_status(status, CAI_ERR_IO); return NULL; }
+    if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || ferror(fp)) { fclose(fp); set_status(status, CAI_ERR_IO); return NULL; }
     if (hdr.magic != CAI_MODEL_MAGIC || hdr.version != CAI_MODEL_VERSION) { fclose(fp); set_status(status, CAI_ERR_FORMAT); return NULL; }
     if (hdr.num_layers == 0 || hdr.num_layers > (size_t)(SIZE_MAX / sizeof(DenseLayer*))) { fclose(fp); set_status(status, CAI_ERR_DIM); return NULL; }
     CaiStatus mlp_st = CAI_OK;
@@ -535,8 +539,12 @@ MLP* mlp_load(const char *path, CaiStatus *status) {
     if (!mlp) { fclose(fp); set_status(status, mlp_st); return NULL; }
     for (size_t i = 0; i < mlp->num_layers; ++i) {
         CaiLayerHeader lhdr;
-        if (fread(&lhdr, sizeof(lhdr), 1, fp) != 1) { mlp_free(mlp); fclose(fp); set_status(status, CAI_ERR_IO); return NULL; }
-        if (lhdr.input_size == 0 || lhdr.output_size == 0 || lhdr.input_size > (uint64_t)SIZE_MAX || lhdr.output_size > (uint64_t)SIZE_MAX) {
+        if (fread(&lhdr, sizeof(lhdr), 1, fp) != 1 || ferror(fp)) { mlp_free(mlp); fclose(fp); set_status(status, CAI_ERR_IO); return NULL; }
+        if (lhdr.input_size == 0 || lhdr.output_size == 0 ||
+            lhdr.input_size > (uint64_t)SIZE_MAX || lhdr.output_size > (uint64_t)SIZE_MAX ||
+            lhdr.input_size > (uint64_t)(SIZE_MAX / lhdr.output_size) ||
+            (lhdr.input_size * lhdr.output_size) > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+            lhdr.output_size > (uint64_t)(SIZE_MAX / sizeof(float))) {
             mlp_free(mlp); fclose(fp); set_status(status, CAI_ERR_DIM); return NULL;
         }
         bool act_valid = false;
@@ -549,7 +557,8 @@ MLP* mlp_load(const char *path, CaiStatus *status) {
         if (!layer) { mlp_free(mlp); fclose(fp); set_status(status, l_st); return NULL; }
         size_t w_count = layer->output_size * layer->input_size;
         if (fread(layer->weights->data, sizeof(float), w_count, fp) != w_count ||
-            fread(layer->bias->data, sizeof(float), layer->output_size, fp) != layer->output_size) {
+            fread(layer->bias->data, sizeof(float), layer->output_size, fp) != layer->output_size ||
+            ferror(fp)) {
             dense_free(layer); mlp_free(mlp); fclose(fp); set_status(status, CAI_ERR_IO); return NULL;
         }
         if (!mat_is_finite(layer->weights) || !vec_is_finite(layer->bias)) {
@@ -557,11 +566,10 @@ MLP* mlp_load(const char *path, CaiStatus *status) {
         }
         mlp->layers[i] = layer;
     }
-    fclose(fp);
+    if (fclose(fp) != 0) { mlp_free(mlp); set_status(status, CAI_ERR_IO); return NULL; }
     set_status(status, CAI_OK);
     return mlp;
 }
-
 
 static unsigned int cai_next_seed(unsigned int *seed) {
     unsigned int s = (seed && *seed != 0u) ? *seed : 123456789u;
