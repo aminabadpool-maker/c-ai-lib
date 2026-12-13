@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <math.h>
 
+#define LEAKY_RELU_ALPHA 0.01f
+
 Vector* vec_create(size_t size) {
     Vector *v = (Vector*)malloc(sizeof(Vector));
     if (!v) return NULL;
@@ -77,12 +79,24 @@ Matrix* mat_mul(const Matrix *a, const Matrix *b) {
     return c;
 }
 
+float act_linear(float x) {
+    return x;
+}
+
 float act_relu(float x) {
     return x > 0.0f ? x : 0.0f;
 }
 
+float act_leaky_relu(float x) {
+    return x > 0.0f ? x : LEAKY_RELU_ALPHA * x;
+}
+
 float act_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+
+float act_tanh(float x) {
+    return tanhf(x);
 }
 
 void vec_apply_activation(Vector *v, float (*act_fn)(float)) {
