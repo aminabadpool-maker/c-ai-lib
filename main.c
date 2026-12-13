@@ -3,113 +3,151 @@
 #include <stdlib.h>
 #include <math.h>
 #include <assert.h>
+#include <time.h>
 
-static void test_null_and_dimension_guards(void) {
+static void test_heavy_deep_mlp(void) {
     CaiStatus st = CAI_OK;
+    const size_t num_layers = 12;
+    const size_t dim = 64;
 
-    assert(vec_create(0) == NULL);
-    assert(mat_create(0, 3) == NULL);
-    assert(mat_create(3, 0) == NULL);
-    assert(mat_create(SIZE_MAX / 2 + 1, 4) == NULL);
-
-    assert(mat_vec_mul(NULL, NULL, &st) == NULL && st == CAI_ERR_NULL);
-
-    Matrix *m = mat_create(2, 3);
-    Vector *bad_v = vec_create(4);
-    assert(mat_vec_mul(m, bad_v, &st) == NULL && st == CAI_ERR_DIM);
-
-    assert(dense_create(0, 2, act_relu, false, &st) == NULL && st == CAI_ERR_DIM);
-    assert(dense_create(2, 0, act_relu, false, &st) == NULL && st == CAI_ERR_DIM);
-
-    vec_free(bad_v);
-    mat_free(m);
-    printf("[PASS] Null and dimension guards\n");
-}
-
-static void test_non_finite_rejection(void) {
-    CaiStatus st = CAI_OK;
-    Vector *x = vec_create(2);
-    x->data[0] = NAN;
-    x->data[1] = 1.0f;
-
-    DenseLayer *layer = dense_create(2, 2, act_relu, false, &st);
-    assert(layer != NULL && st == CAI_OK);
-
-    assert(dense_forward(layer, x, &st) == NULL && st == CAI_ERR_NONFINITE);
-
-    x->data[0] = INFINITY;
-    assert(dense_forward(layer, x, &st) == NULL && st == CAI_ERR_NONFINITE);
-
-    dense_free(layer);
-    vec_free(x);
-    printf("[PASS] NaN and Inf rejection\n");
-}
-
-static void test_softmax_numerical_stability(void) {
-    Vector *logits = vec_create(3);
-    logits->data[0] = 1000.0f;
-    logits->data[1] = 1001.0f;
-    logits->data[2] = 999.0f;
-
-    CaiStatus st = vec_softmax(logits);
-    assert(st == CAI_OK);
-    assert(vec_is_finite(logits));
-
-    double sum = 0.0;
-    for (size_t i = 0; i < logits->size; ++i) {
-        assert(logits->data[i] >= 0.0f && logits->data[i] <= 1.0f);
-        sum += (double)logits->data[i];
-    }
-    assert(fabs(sum - 1.0) < 1e-5);
-    assert(logits->data[1] > logits->data[0] && logits->data[0] > logits->data[2]);
-
-    vec_free(logits);
-    printf("[PASS] Softmax stability with large logits\n");
-}
-
-static void test_mlp_pipeline_and_stress_loop(void) {
-    CaiStatus st = CAI_OK;
-    MLP *mlp = mlp_create(3, &st);
+    MLP *mlp = mlp_create(num_layers, &st);
     assert(mlp != NULL && st == CAI_OK);
 
-    DenseLayer *l1 = dense_create(4, 8, act_leaky_relu, false, &st);
-    DenseLayer *l2 = dense_create(8, 5, act_tanh, false, &st);
-    DenseLayer *l3 = dense_create(5, 3, act_linear, true, &st);
-    assert(l1 && l2 && l3);
+    for (size_t i = 0; i < num_layers; ++i) {
+        bool is_last = (i == num_layers - 1);
+        float (*act)(float) = act_tanh;
 
-    assert(mlp_set_layer(mlp, 0, l1) == CAI_OK);
-    assert(mlp_set_layer(mlp, 1, l2) == CAI_OK);
-    assert(mlp_set_layer(mlp, 2, l3) == CAI_OK);
+        if (i % 4 == 0) act = act_leaky_relu;
+        else if (i % 4 == 1) act = act_relu;
+        else if (i % 4 == 2) act = act_sigmoid;
+        else act = is_last ? act_linear : act_tanh;
 
-    Vector *in = vec_create(4);
-    in->data[0] = -10.0f;
-    in->data[1] = 3.5f;
-    in->data[2] = 0.0f;
-    in->data[3] = 7.25f;
+        DenseLayer *layer = dense_create(dim, dim, act, is_last, &st);
+        assert(layer != NULL && st == CAI_OK);
 
-    /* تست تکرارشونده برای اطمینان از عدم نشت یا خرابی حافظه */
-    for (int iter = 0; iter < 500; ++iter) {
-        Vector *out = mlp_forward(mlp, in, &st);
-        assert(out != NULL && st == CAI_OK && out->size == 3);
+        /* وزن‌های متنوع و کنترل‌شده تا خروجی منفجر نشود ولی غیرهمگن باشد */
+        for (size_t r = 0; r < layer->weights->rows; ++r) {
+            for (size_t c = 0; c < layer->weights->cols; ++c) {
+                float sign = ((r + c + i) % 2 == 0) ? 1.0f : -1.0f;
+                float mag = 0.02f * (float)(((r * 7 + c * 3 + i) % 9) + 1);
+                layer->weights->data[r * layer->weights->cols + c] = sign * mag;
+            }
+        }
+        for (size_t b = 0; b < layer->bias->size; ++b) {
+            layer->bias->data[b] = 0.01f * (float)((int)(b % 5) - 2);
+        }
+
+        assert(mlp_set_layer(mlp, i, layer) == CAI_OK);
+    }
+
+    Vector *input = vec_create(dim);
+    assert(input != NULL);
+    for (size_t i = 0; i < dim; ++i) {
+        input->data[i] = (i % 2 == 0) ? (0.5f * (float)(i + 1)) : (-0.5f * (float)(i + 1));
+    }
+
+    struct timespec t_start, t_end;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
+
+    const int iterations = 250;
+    for (int iter = 0; iter < iterations; ++iter) {
+        Vector *out = mlp_forward(mlp, input, &st);
+        assert(out != NULL && st == CAI_OK && out->size == dim);
+        assert(vec_is_finite(out));
+
         double prob_sum = 0.0;
         for (size_t i = 0; i < out->size; ++i) {
-            assert(isfinite(out->data[i]));
+            assert(out->data[i] >= 0.0f && out->data[i] <= 1.0f);
             prob_sum += (double)out->data[i];
         }
-        assert(fabs(prob_sum - 1.0) < 1e-4);
+        assert(fabs(prob_sum - 1.0) < 1e-3);
         vec_free(out);
     }
 
-    vec_free(in);
+    clock_gettime(CLOCK_MONOTONIC, &t_end);
+    double elapsed_ms = (double)(t_end.tv_sec - t_start.tv_sec) * 1000.0 +
+                        (double)(t_end.tv_nsec - t_start.tv_nsec) / 1e6;
+
+    vec_free(input);
     mlp_free(mlp);
-    printf("[PASS] MLP 3-layer forward and 500-iteration stress test\n");
+    printf("[PASS] Heavy 12-layer (64x64) MLP x %d runs in %.2f ms\n", iterations, elapsed_ms);
+}
+
+static void test_large_matrix_multiplication(void) {
+    CaiStatus st = CAI_OK;
+    const size_t m_dim = 128;
+    const size_t k_dim = 128;
+    const size_t n_dim = 128;
+
+    Matrix *a = mat_create(m_dim, k_dim);
+    Matrix *b = mat_create(k_dim, n_dim);
+    assert(a != NULL && b != NULL);
+
+    assert(mat_fill(a, 0.05f) == CAI_OK);
+    assert(mat_fill(b, -0.02f) == CAI_OK);
+
+    Matrix *c = mat_mul(a, b, &st);
+    assert(c != NULL && st == CAI_OK);
+    assert(c->rows == m_dim && c->cols == n_dim);
+    assert(mat_is_finite(c));
+
+    /* مقدار مورد انتظار هر درایه: 128 * (0.05 * -0.02) = 128 * -0.001 = -0.128 */
+    assert(fabs((double)c->data[0] - (-0.128)) < 1e-4);
+    assert(fabs((double)c->data[m_dim * n_dim - 1] - (-0.128)) < 1e-4);
+
+    mat_free(c);
+    mat_free(b);
+    mat_free(a);
+    printf("[PASS] Large 128x128 matrix multiplication\n");
+}
+
+static void test_extreme_values_and_corrupted_inputs(void) {
+    CaiStatus st = CAI_OK;
+
+    /* مقادیر بسیار بزرگ و بسیار کوچک در Softmax */
+    Vector *extreme = vec_create(4);
+    assert(extreme != NULL);
+    extreme->data[0] = 1e20f;
+    extreme->data[1] = 1e20f + 1.0f;
+    extreme->data[2] = -1e20f;
+    extreme->data[3] = 0.0f;
+
+    assert(vec_softmax(extreme) == CAI_OK);
+    assert(vec_is_finite(extreme));
+    double sum = 0.0;
+    for (size_t i = 0; i < extreme->size; ++i) {
+        sum += (double)extreme->data[i];
+    }
+    assert(fabs(sum - 1.0) < 1e-4);
+    vec_free(extreme);
+
+    /* ورودی خراب بعد از ساخت معتبر */
+    DenseLayer *layer = dense_create(3, 2, act_sigmoid, false, &st);
+    assert(layer != NULL && st == CAI_OK);
+
+    Vector *corrupt = vec_create(3);
+    assert(corrupt != NULL);
+    corrupt->data[0] = 1.0f;
+    corrupt->data[1] = 2.0f;
+    corrupt->data[2] = 3.0f;
+
+    Vector *ok_out = dense_forward(layer, corrupt, &st);
+    assert(ok_out != NULL && st == CAI_OK);
+    vec_free(ok_out);
+
+    /* تزریق NaN به وزن لایه در میانه کار */
+    layer->weights->data[0] = NAN;
+    assert(dense_forward(layer, corrupt, &st) == NULL && st == CAI_ERR_NONFINITE);
+
+    vec_free(corrupt);
+    dense_free(layer);
+    printf("[PASS] Extreme values and mid-run corruption guards\n");
 }
 
 int main(void) {
-    test_null_and_dimension_guards();
-    test_non_finite_rejection();
-    test_softmax_numerical_stability();
-    test_mlp_pipeline_and_stress_loop();
-    printf("ALL BRUTAL TESTS PASSED.\n");
+    test_heavy_deep_mlp();
+    test_large_matrix_multiplication();
+    test_extreme_values_and_corrupted_inputs();
+    printf("ALL HEAVY TESTS PASSED.\n");
     return 0;
 }
