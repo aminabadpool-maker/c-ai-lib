@@ -64,6 +64,8 @@ typedef struct {
     size_t output_size;
     Matrix *weights;
     Vector *bias;
+    Matrix *vel_weights;
+    Vector *vel_bias;
     ActivationFn activation;
     ActivationFn activation_deriv;
     bool use_softmax;
@@ -86,6 +88,13 @@ MLP* mlp_create(size_t num_layers, CaiStatus *status);
 CaiStatus mlp_set_layer(MLP *mlp, size_t index, DenseLayer *layer);
 void mlp_free(MLP *mlp);
 Vector* mlp_forward(const MLP *mlp, const Vector *input, CaiStatus *status);
+CaiStatus mlp_train_step_momentum(MLP *mlp,
+                                  const Vector *input,
+                                  const Vector *target,
+                                  float learning_rate,
+                                  float momentum,
+                                  float *loss_out);
+
 CaiStatus mlp_train_step(MLP *mlp,
                          const Vector *input,
                          const Vector *target,
@@ -94,6 +103,17 @@ CaiStatus mlp_train_step(MLP *mlp,
 
 CaiStatus mlp_save(const MLP *mlp, const char *path);
 MLP* mlp_load(const char *path, CaiStatus *status);
+
+CaiStatus mlp_fit_momentum(MLP *mlp,
+                           const Vector * const *inputs,
+                           const Vector * const *targets,
+                           size_t num_samples,
+                           size_t epochs,
+                           float learning_rate,
+                           float momentum,
+                           bool shuffle,
+                           unsigned int *seed,
+                           float *final_loss_out);
 
 CaiStatus mlp_fit(MLP *mlp,
                   const Vector * const *inputs,
