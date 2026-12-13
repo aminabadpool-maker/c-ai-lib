@@ -534,12 +534,23 @@ MLP* mlp_load(const char *path, CaiStatus *status) {
     return mlp;
 }
 
+
+static unsigned int cai_next_seed(unsigned int *seed) {
+    unsigned int s = (seed && *seed != 0u) ? *seed : 123456789u;
+    s = s * 1103515245u + 12345u;
+    if (s == 0u) s = 1u;
+    if (seed) *seed = s;
+    return s;
+}
+
 CaiStatus mlp_fit(MLP *mlp,
                   const Vector * const *inputs,
                   const Vector * const *targets,
                   size_t num_samples,
                   size_t epochs,
                   float learning_rate,
+                  bool shuffle,
+                  unsigned int *seed,
                   float *final_loss_out) {
     if (!mlp || !inputs || !targets) return CAI_ERR_NULL;
     if (num_samples == 0 || epochs == 0) return CAI_ERR_DIM;
@@ -547,19 +558,36 @@ CaiStatus mlp_fit(MLP *mlp,
     for (size_t n = 0; n < num_samples; ++n) {
         if (!inputs[n] || !targets[n]) return CAI_ERR_NULL;
     }
+
+    size_t *order = (size_t*)malloc(num_samples * sizeof(size_t));
+    if (!order) return CAI_ERR_ALLOC;
+    for (size_t n = 0; n < num_samples; ++n) order[n] = n;
+
     double last_epoch_loss = 0.0;
     for (size_t ep = 0; ep < epochs; ++ep) {
+        if (shuffle && num_samples > 1) {
+            for (size_t i = num_samples - 1; i > 0; --i) {
+                unsigned int r = cai_next_seed(seed);
+                size_t j = (size_t)(r % (unsigned int)(i + 1));
+                size_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
         double epoch_loss = 0.0;
-        for (size_t n = 0; n < num_samples; ++n) {
+        for (size_t k = 0; k < num_samples; ++k) {
+            size_t idx = order[k];
             float step_loss = 0.0f;
-            CaiStatus st = mlp_train_step(mlp, inputs[n], targets[n], learning_rate, &step_loss);
-            if (st != CAI_OK) return st;
-            if (!isfinite(step_loss)) return CAI_ERR_NONFINITE;
+            CaiStatus st = mlp_train_step(mlp, inputs[idx], targets[idx], learning_rate, &step_loss);
+            if (st != CAI_OK) { free(order); return st; }
+            if (!isfinite(step_loss)) { free(order); return CAI_ERR_NONFINITE; }
             epoch_loss += (double)step_loss;
         }
         last_epoch_loss = epoch_loss / (double)num_samples;
-        if (!isfinite(last_epoch_loss)) return CAI_ERR_NONFINITE;
+        if (!isfinite(last_epoch_loss)) { free(order); return CAI_ERR_NONFINITE; }
     }
+
+    free(order);
     if (final_loss_out) *final_loss_out = (float)last_epoch_loss;
     return CAI_OK;
 }

@@ -101,6 +101,8 @@ CaiStatus mlp_fit(MLP *mlp,
                   size_t num_samples,
                   size_t epochs,
                   float learning_rate,
+                  bool shuffle,
+                  unsigned int *seed,
                   float *final_loss_out);
 
 #endif
